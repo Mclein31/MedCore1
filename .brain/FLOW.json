@@ -394,6 +394,54 @@
    "layer": "backend",
    "detail": "Checks Cora peso figures against recorded ledger; retries once or falls back to deterministic summary.",
    "file": "apps/api/src/services/ai/coraService.ts"
+  },
+  {
+   "id": "actor.dev",
+   "label": "Developer",
+   "kind": "actor",
+   "layer": "frontend",
+   "detail": "Pushes commits or opens pull requests that trigger CI.",
+   "file": ""
+  },
+  {
+   "id": "ext.gha",
+   "label": "GitHub Actions",
+   "kind": "external",
+   "layer": "external",
+   "detail": "Runs the CI workflow on every push and pull request.",
+   "file": ""
+  },
+  {
+   "id": "cfg.ci",
+   "label": "CI workflow",
+   "kind": "config",
+   "layer": "backend",
+   "detail": "Typecheck, lint, format, tests against Postgres 17, build, then the dependency audits.",
+   "file": ".github/workflows/ci.yml"
+  },
+  {
+   "id": "job.audit",
+   "label": "Prod audit gate",
+   "kind": "job",
+   "layer": "backend",
+   "detail": "Compares npm audit advisories with the real production dependency graph of api, web and domain.",
+   "file": "scripts/audit-prod.mjs"
+  },
+  {
+   "id": "ext.npm",
+   "label": "npm registry audit",
+   "kind": "external",
+   "layer": "external",
+   "detail": "Supplies the advisory list for npm audit and the dependency tree for npm ls.",
+   "file": ""
+  },
+  {
+   "id": "dc.audit",
+   "label": "Shipped advisory?",
+   "kind": "decision",
+   "layer": "backend",
+   "detail": "Fails the build if a high or critical advisory hits a shipped package or npm output is unreadable; unshipped ones are only reported.",
+   "file": "scripts/audit-prod.mjs"
   }
  ],
  "edges": [
@@ -866,6 +914,41 @@
    "from": "svc.gatepass",
    "to": "db.core",
    "label": "writes"
+  },
+  {
+   "from": "actor.dev",
+   "to": "ext.gha",
+   "label": "pushes"
+  },
+  {
+   "from": "ext.gha",
+   "to": "cfg.ci",
+   "label": "runs"
+  },
+  {
+   "from": "cfg.ci",
+   "to": "job.audit",
+   "label": "audit step"
+  },
+  {
+   "from": "job.audit",
+   "to": "ext.npm",
+   "label": "npm ls / npm audit"
+  },
+  {
+   "from": "ext.npm",
+   "to": "dc.audit",
+   "label": "advisories"
+  },
+  {
+   "from": "dc.audit",
+   "to": "actor.dev",
+   "label": "yes: build fails"
+  },
+  {
+   "from": "dc.audit",
+   "to": "cfg.ci",
+   "label": "no: continues"
   }
  ],
  "flows": [
@@ -952,6 +1035,18 @@
     "api.users",
     "svc.notify",
     "ext.smtp"
+   ]
+  },
+  {
+   "name": "CI dependency audit",
+   "steps": [
+    "actor.dev",
+    "ext.gha",
+    "cfg.ci",
+    "job.audit",
+    "ext.npm",
+    "dc.audit",
+    "actor.dev"
    ]
   }
  ]
