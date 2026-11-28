@@ -216,7 +216,7 @@
    "label": "Operations API",
    "kind": "api",
    "layer": "backend",
-   "detail": "Beds, claims and eSOA, analytics, notifications, lobby verify and facility rules.",
+   "detail": "Patients, beds, disputes, claims and eSOA, analytics, notifications, SMS outbox (physicians see only their own patients), lobby verify and facility rules.",
    "file": "apps/api/src/routes/staffOperations.ts"
   },
   {
@@ -442,6 +442,22 @@
    "layer": "backend",
    "detail": "Fails the build if a high or critical advisory hits a shipped package or npm output is unreadable; unshipped ones are only reported.",
    "file": "scripts/audit-prod.mjs"
+  },
+  {
+   "id": "svc.disputes",
+   "label": "Dispute service",
+   "kind": "service",
+   "layer": "backend",
+   "detail": "Files and resolves charge disputes with separation of duties; a waiver recomputes the bill and may clear the stay, and voided stays are refused.",
+   "file": "apps/api/src/services/disputes.ts"
+  },
+  {
+   "id": "dc.voided",
+   "label": "Stay voided?",
+   "kind": "decision",
+   "layer": "backend",
+   "detail": "A voided stay is frozen: resolving its disputes or marking its claim transmitted is rejected with 409.",
+   "file": "apps/api/src/routes/staffOperations.ts"
   }
  ],
  "edges": [
@@ -949,6 +965,46 @@
    "from": "dc.audit",
    "to": "cfg.ci",
    "label": "no: continues"
+  },
+  {
+   "from": "api.ops",
+   "to": "dc.voided",
+   "label": "resolve / transmit"
+  },
+  {
+   "from": "dc.voided",
+   "to": "svc.w.bridge",
+   "label": "yes: 409"
+  },
+  {
+   "from": "dc.voided",
+   "to": "svc.disputes",
+   "label": "no: resolve dispute"
+  },
+  {
+   "from": "dc.voided",
+   "to": "db.core",
+   "label": "no: claim transmitted"
+  },
+  {
+   "from": "api.patient",
+   "to": "svc.disputes",
+   "label": "files dispute"
+  },
+  {
+   "from": "api.encounters",
+   "to": "svc.disputes",
+   "label": "files dispute"
+  },
+  {
+   "from": "svc.disputes",
+   "to": "svc.ledger",
+   "label": "recalculates, settles"
+  },
+  {
+   "from": "svc.disputes",
+   "to": "db.core",
+   "label": "writes"
   }
  ],
  "flows": [
