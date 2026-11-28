@@ -441,6 +441,8 @@ staffOperationRoutes.post('/claims/:id/mark-transmitted', requirePermission('cla
       .where(and(eq(philhealthClaims.id, id), eq(encounters.facilityId, c.var.staff.facilityId)))
       .for('update', { of: philhealthClaims });
     if (!row) throw notFound('Claim');
+    if (row.encounter.voidedAt)
+      throw conflict('STAY_VOIDED', 'This stay was voided and can no longer change.');
     if (row.encounter.billState === 'DRAFT') throw conflict('BILL_NOT_FINAL', 'Finalize the bill first.');
     if (row.claim.status === 'TRANSMITTED' || row.claim.status === 'PAID')
       throw conflict('ALREADY_TRANSMITTED', 'This claim was already transmitted.');
@@ -780,6 +782,12 @@ staffOperationRoutes.post('/notifications/mark-read', jsonBody(MarkReadBody), as
 });
 
 staffOperationRoutes.get('/notifications/sms-outbox', requirePermission('encounter:read'), async (c) => {
+  const staff = c.var.staff;
+  // Physicians see only messages about their own patients, as everywhere else.
+  const ownStaysOnly =
+    staff.role === 'ATTENDING_PHYSICIAN'
+      ? sql`exists (select 1 from ${encounters} where ${encounters.id}::text = ${auditLogs.resourceId}::text and ${staffEncounterScope(staff)})`
+      : undefined;
   const rows = await c.var.db
     .select({
       id: auditLogs.id,
@@ -793,6 +801,7 @@ staffOperationRoutes.get('/notifications/sms-outbox', requirePermission('encount
       and(
         eq(auditLogs.facilityId, c.var.staff.facilityId),
         sql`${auditLogs.action} IN ('PATIENT_SMS_LOGGED', 'DOCTOR_PF_NUDGED', 'BILL_SENT')`,
+        ownStaysOnly,
       ),
     )
     .orderBy(desc(auditLogs.id))

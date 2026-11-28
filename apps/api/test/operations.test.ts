@@ -18,6 +18,26 @@ describe('facility settings', () => {
   });
 });
 
+describe('SMS outbox', () => {
+  it('shows a physician only messages about their own patients', async () => {
+    const stay = await stayAwaitingSettlement(h, { patientIndex: 8, bedIndex: 8 });
+    const sent = await stay.billing.post(`${stay.base}/notify`, {
+      kind: 'PATIENT_SMS',
+      message: 'Your bill is ready.',
+    });
+    expect(sent.status).toBe(200);
+
+    const messages = async (who: typeof stay.billing) => {
+      const res = await who.get('/api/v1/staff/notifications/sms-outbox');
+      expect(res.status).toBe(200);
+      return res.body.items.map((i: { message: string }) => i.message);
+    };
+    expect(await messages(stay.billing)).toContain('Your bill is ready.');
+    expect(await messages(stay.doctor)).toContain('Your bill is ready.');
+    expect(await messages(await h.staff('ATTENDING_PHYSICIAN', 1))).toEqual([]);
+  });
+});
+
 describe('staff notifications', () => {
   it('keeps read marks in the database, not in process memory', async () => {
     const stay = await stayAwaitingSettlement(h, { patientIndex: 9, bedIndex: 9 });

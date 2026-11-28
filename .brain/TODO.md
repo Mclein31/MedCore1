@@ -26,10 +26,10 @@ Status key: ⬜ to do · ✅ done · 👤 needs the owner. Order inside each gro
 - ⬜ H8: confirm ownership of `medcore1.vercel.app` (it served an unrelated site on 2026-10-16) and drop it from `ALLOWED_ORIGINS` in `apps/api/wrangler.jsonc` if it is not ours.
 - ✅ No staff AI rate limiter in v2 (only per-patient Cora/OCR) — done 2026-11-16: added Postgres-backed `LIMITS.staffAi` (`staff-ai`, 60 per 600 s per `staff.id`) enforced across all `/api/v1/staff/ai/*` endpoints.
 - ✅ Re-check H6 login fixes & M5 public health endpoint (from 2026-10-16 audit) against v2 — done 2026-11-16: H6 is implemented in v2 (`Email` trim/lowercase, uniform `401 INVALID_CREDENTIALS` across missing/inactive/locked/bad-password, `verifyAgainstDummy` keyed by iteration count, `timingSafeEqual`, `12–128` password policy with `128`-char login cap, patient email OTP + admin invite reset; expanded tests in `security.test.ts`); M5 `/api/health` returning only `{ status, database: 'ok' | 'error' }` (503 on error) matches the audit's exact fix with details behind auth (added 503 non-leak test).
-- ⬜ Remaining audit items not yet re-checked against v2: M9 dependency upgrades, D13 retention schedule review (v2 has an hourly purge cron).
+- ✅ M9 and D13 re-checked against v2 (2026-11-28). M9: the old criticals (`shell-quote`) and Tailwind 3 chain are gone and CI has an audit gate; residuals are below. D13: the hourly cron purges login codes and MFA challenges (24 h after expiry), rate-limit buckets (24 h) and sessions (30 days after expiry or revocation), now covered by `retention.test.ts`; `ai_result_cache` and `sms_dispatches` no longer exist. Gaps are below.
 - ⬜ Abuse controls beyond the current rate limits (patient email-code identity is done).
 - ⬜ Backend-bound expiring magic links (the Clarify selector is a demonstration); real gateway confirmation and legal signing (simulated by design; see DECISIONS); production controls for staff simulation workflows.
-- ⬜ Resolve npm audit advisories compatibly; no forced downgrades or breaking SDK changes. 2026-11-18: the server/web production graph is clean (`hono` and `@hono/node-server` upgraded; the CI gate is `scripts/audit-prod.mjs`). Still open: the mobile production tree has 29 (2 moderate, 27 high), the whole repo including dev tooling about 44 (13 moderate, 31 high). `picomatch` (GHSA-fc5q-39xc-vjpf) has no patched release yet; re-check it, and the vite / `@vitejs/plugin-react` peer conflict that makes plain `npm audit fix` fail with ERESOLVE.
+- ⬜ npm audit residuals (2026-11-28): server/web production graph clean; whole repo 10 (9 moderate, 1 high), mobile production 3 moderate. The high is dev-only `undici` 7.29.1, pinned by `wrangler` 4.151.0's miniflare. `picomatch` GHSA-fc5q-39xc-vjpf was withdrawn 2026-11-18. Plain `npm audit fix --dry-run` no longer hits ERESOLVE, but it would also move expo, Babel and wrangler, so it was not applied. See suggested improvements.
 - ⬜ Official PhilHealth eSOA DTD conformance is unproven (current XML is syntactically valid with the circular namespaces).
 
 ## Open: database and environments
@@ -52,3 +52,36 @@ Status key: ⬜ to do · ✅ done · 👤 needs the owner. Order inside each gro
 - ✅ (2026-10-16) v2 domain package, hardened API, staff dashboard (patient web portal removed; patients use the mobile app), v2 mobile app, shared `@medcore/icons`; CI workflow.
 - ✅ 2026-10-16 audit items implemented in v2 by design (verified in code 2026-11-15): C1 (no password prefill, `SEED_PASSWORD`, seed refuses remote hosts), C2 (patient email-code sign-in only), C3 (Postgres rate limits on login, codes, MFA, gate-pass verify, payments and patient AI), H1 (PIN derived not stored, 5 wrong PINs void the pass), H2 (`SameSite=Strict` + `x-medcore-csrf` header + Origin/Fetch Metadata), H3 (no web token in `localStorage`; cookies only), H4 (`env.ts` validation, `GATE_PASS_SECRET` required, no public fallback), H5, H7 (30 min staff idle timeout), H9, H10 (physicians scoped to own patients), M1 (client IP from `cf-connecting-ip` via `TRUST_PROXY=cloudflare`), M2 (security headers), M3 (audited PHI reads), M4 (AI input caps), M6 (`PATIENT_ONLINE_PAYMENTS`), M8 (waiver separation of duties), D15 (append-only audit log), staff TOTP MFA and invitations, Vitest + CI + lint, `encounters.ts` split into route modules.
 - ✅ Obsolete (v1 only, superseded by the v2 schema 2026-10-17): v1 migration drift D12 (`__drizzle_migrations` 0004–0007 on `demo`), the draft security migration `0006`/`0008`, `ai_conversations`/`ai_audit_logs` telemetry tables, and the Oct 11–14 v1 dashboard/mobile publication task.
+
+## Suggested improvements (research 2026-11-28)
+Found but not done. Items marked (UI) would change something a user sees or does, so they wait until after the demo or need the owner.
+
+### Defects confirmed
+- ⬜ `POST /api/v1/staff/promissory-notes/:id/installments/:seq/pay` always returns 500: it rewrites `schedule`, which the `promissory_notes_terms_frozen` trigger rejects. No dashboard screen appears to call it (only a `v2Bridge.ts` mapping). A fix needs a migration (installment payments in their own table). It must also record a payment and receipt, lock the encounter and recalculate the ledger. As written, marking the note `SETTLED` would drop it from `financedCents` and reopen the balance.
+
+### Found by reading the code (not reproduced unless noted)
+- ⬜ An expired (24 h) or voided (5 wrong PINs) exit pass cannot be reissued: no route does it. Check demo passes before 2026-12-10.
+- ⬜ (UI) `/encounters/:id/notify` needs only `encounter:read`, so an HMO coordinator (reproduced) can write free text that appears in the patient's timeline.
+- ⬜ Waiving a PF or room charge clamps the patient excess to remaining `COVERED` lines only, ignoring `EXCLUDED` ones.
+- ⬜ eSOA export still works for a voided stay.
+- ⬜ Two concurrent accept-invite calls with one token can both set a password; failed-login counting is not atomic (bounded by the per-email rate limit).
+- ⬜ v2 exposes `/staff/ai/cora/chat`, but a carried-forward decision says staff cannot call Cora. Reconcile.
+- ⬜ The Worker `scheduled` handler does not log purge counts (Node does).
+- ⬜ Refunds are still missing; a waiver after payment records `creditCents` and still issues the exit pass (now tested).
+
+### Retention (D13)
+- ⬜ No retention period for `audit_logs` (append-only; holds IP, user agent, staff/patient email and SMS message text), timeline events or patient records. Owner/DPO policy decision under RA 10173.
+- ⬜ Not purged: `staff_notification_reads`, used recovery codes, expired invite token hashes, abandoned pending MFA secrets.
+
+### Dependencies (M9), after the demo
+- ⬜ `npm install -D wrangler@^4.165.0 -w @medcore/api` clears the `undici` high; then test `wrangler dev` and a deploy. A root `overrides` entry was tried and rejected (`npm ls` reported an invalid tree).
+- ⬜ `drizzle-kit` → old `esbuild` (moderate) and `@expo/fingerprint` → `minimatch` (moderate): npm offers only breaking downgrades.
+- ⬜ `expo install --check` (2026-11-28): `expo` 58.0.25 → ~58.1.0, plus patches for `expo-crypto`, `expo-notifications`, `expo-splash-screen`. Needs a native rebuild and device check.
+
+### MedCore-Website (read only, nothing changed)
+- ⬜ The contact form sends nothing: `src/main.js` waits 700 ms, then says "Received" and that the team will reply within 1 business day.
+- ⬜ The copy uses figures `NOTES.md` §2 retracted (15–20% RTH, 8-hour discharge, PHAPi ₱4–10B) and calls demo economics "verified". Check before judges see it.
+- ⬜ It says the exit pass PIN has 4 digits (two places); it has 6.
+- ⬜ Canonical URL is the placeholder `medcore.example.com`; `og:image` is a relative SVG, which many link previews ignore.
+- ⬜ `vite` 6.4.4 has a moderate dev-server advisory (compatible fix available); `vercel.json` sets no security headers.
+

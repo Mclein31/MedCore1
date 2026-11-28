@@ -2,6 +2,13 @@
 
 Newest first, condensed. Decisions are in `DECISIONS.md`. v1-era entries (Sep 26 to the 2026-10-16 audit fixes) are in [archive/CHANGELOG_ARCHIVE.md](archive/CHANGELOG_ARCHIVE.md).
 
+## [2026-11-28] Dependency and safety review (no UI changes)
+- API: resolving a dispute or marking a claim transmitted on a voided stay now returns 409 `STAY_VOIDED` (a late waiver could change a voided bill and issue an exit pass). The SMS outbox shows physicians only their own patients.
+- Tests: new `money.test.ts` (waiver limit, credit after payment, dispute holds the pass, promissory financing, voided stays), `retention.test.ts`, and an SMS outbox scope case.
+- Dependencies: `typescript-eslint` 8.71.2 → 8.74.0 (lockfile only, lint tooling). `picomatch` advisory withdrawn upstream. M9 and D13 re-checked; findings in `TODO.md`.
+- Verified: clean `npm ci`, `npm run check` (96 API, 32 domain, 34 mobile, 21 web tests; lint 0 errors), format check, `audit-prod.mjs`, Worker dry run, web build byte-identical to before.
+- Not deployed: the API changes ship with the owner's pending Worker deploy.
+
 ## [2026-11-18] CI dependency audit fixed
 - CI run #21 (`4578d1f`) failed only at the dependency audit: new advisories since 2026-11-16. `hono` 4.13.13 → 4.13.19 and `@hono/node-server` 2.1.5 → 2.1.9 in `apps/api` (moderate: mount and RegExpRouter middleware bypass, `csrf()` and `validator('form')` gaps, backslash paths, `ECONNRESET` crash). Lockfile change limited to those two packages.
 - The remaining high finding, `picomatch` ReDoS (GHSA-fc5q-39xc-vjpf, every version up to the latest 4.0.7, no patch), reaches the audit only through mobile React Native/Expo tooling and vite/vitest. `scripts/audit-prod.mjs` now gates the server/web audit on the real production graph (`npm ls --omit=dev --all`) and prints the rest. See DECISIONS 2026-11-18.

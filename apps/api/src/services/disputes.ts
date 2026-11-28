@@ -83,6 +83,8 @@ export async function resolveDispute(
   if (!candidate) throw notFound('Dispute');
   // Respect the global lock order: encounter first, then the dispute and its charge.
   const encounter = await lockEncounter(tx, candidate.encounterId, staff.facilityId);
+  // A void freezes the stay: a late waiver must not change its bill or clear it for exit.
+  if (encounter.voidedAt) throw conflict('STAY_VOIDED', 'This stay was voided and can no longer change.');
   const [dispute] = await tx.select().from(disputes).where(eq(disputes.id, disputeId)).for('update');
   if (!dispute) throw notFound('Dispute');
   if (dispute.status !== 'OPEN') throw conflict('ALREADY_RESOLVED', 'This dispute was already resolved.');
