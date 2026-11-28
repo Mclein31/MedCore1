@@ -3,6 +3,7 @@
 Newest first, condensed. Decisions are in `DECISIONS.md`. v1-era entries (Sep 26 to the 2026-10-16 audit fixes) are in [archive/CHANGELOG_ARCHIVE.md](archive/CHANGELOG_ARCHIVE.md).
 
 ## [2026-11-28] Dependency and safety review (no UI changes)
+- API backend fixes (no UI changes, not deployed): promissory installment payments work (migration `0004_promissory_installment_payments`, payment + receipt per installment, financed moves to paid); eSOA export refuses a voided stay (409 `STAY_VOIDED`); accept-invite and failed-login counting are atomic; the Worker cron logs purge counts like Node; a waiver no longer counts removed lines when it clamps the room/PF excess (`EXCLUDED` lines stay out by design, see `TODO.md`). Verified with `npm run check` (32 domain, 104 API, 34 mobile, 21 web tests; lint 0 errors), format check and a Worker dry run.
 - API: resolving a dispute or marking a claim transmitted on a voided stay now returns 409 `STAY_VOIDED` (a late waiver could change a voided bill and issue an exit pass). The SMS outbox shows physicians only their own patients.
 - Tests: new `money.test.ts` (waiver limit, credit after payment, dispute holds the pass, promissory financing, voided stays), `retention.test.ts`, and an SMS outbox scope case.
 - Dependencies: `typescript-eslint` 8.71.2 → 8.74.0 (lockfile only, lint tooling). `picomatch` advisory withdrawn upstream. M9 and D13 re-checked; findings in `TODO.md`.

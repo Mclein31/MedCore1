@@ -9,7 +9,7 @@ import {
   SixDigitCode,
   StaffLoginBody,
 } from '@medcore/domain';
-import { and, eq, gt } from 'drizzle-orm';
+import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppBindings, AppContext } from '../context';
@@ -100,22 +100,31 @@ staffAuthRoutes.post('/login', jsonBody(StaffLoginBody), async (c) => {
 
   const result = await verifyPassword(password, user.passwordHash, config.pbkdf2Iterations);
   if (!result.ok) {
-    const failures = user.failedLoginCount + 1;
-    const lock = failures >= MAX_FAILED_LOGINS;
-    await c.var.db
+    // One atomic UPDATE counts the failure from the stored value, so concurrent wrong
+    // passwords are each counted once and exactly one of them sets the lock. A failure
+    // that lands while another request has just locked the account is not counted again.
+    const next = sql`${staffUsers.failedLoginCount} + 1`;
+    const locks = sql`${next} >= ${MAX_FAILED_LOGINS}`;
+    const [counted] = await c.var.db
       .update(staffUsers)
       .set({
-        failedLoginCount: lock ? 0 : failures,
-        lockedUntil: lock ? new Date(now.getTime() + LOCKOUT_MS) : user.lockedUntil,
+        failedLoginCount: sql`case when ${locks} then 0 else ${next} end`,
+        lockedUntil: sql`case when ${locks} then ${new Date(now.getTime() + LOCKOUT_MS).toISOString()}::timestamptz else ${staffUsers.lockedUntil} end`,
       })
-      .where(eq(staffUsers.id, user.id));
+      .where(
+        and(eq(staffUsers.id, user.id), or(isNull(staffUsers.lockedUntil), lte(staffUsers.lockedUntil, now))),
+      )
+      .returning({ failedLoginCount: staffUsers.failedLoginCount });
+    const lock = Boolean(counted && counted.failedLoginCount === 0);
     await audit(c, c.var.db, {
       action: lock ? 'STAFF_ACCOUNT_LOCKED' : 'STAFF_LOGIN_FAILED',
       resourceType: 'staff_user',
       resourceId: user.id,
       facilityId: user.facilityId,
       actor: staffActor(user),
-      detail: { reason: 'bad_password', failures },
+      detail: counted
+        ? { reason: 'bad_password', failures: lock ? MAX_FAILED_LOGINS : counted.failedLoginCount }
+        : { reason: 'locked' },
     });
     throw invalidCredentials();
   }
@@ -281,29 +290,35 @@ staffAuthRoutes.post('/mfa/enroll/confirm', jsonBody(MfaEnrollConfirmBody), asyn
   });
 });
 
+const inviteInvalid = () =>
+  new ApiError(
+    410,
+    'INVITE_INVALID',
+    'This invitation link is invalid or has expired. Ask your administrator for a new one.',
+  );
+
 staffAuthRoutes.post('/accept-invite', jsonBody(AcceptInviteBody), async (c) => {
   const { token, password } = c.req.valid('json');
   await enforce(c, [[LIMITS.inviteAccept, c.var.ip]]);
   const { config, now: clock } = c.var.services;
   const now = clock();
+  const tokenHash = await sha256Hex(token);
   const [user] = await c.var.db
     .select()
     .from(staffUsers)
-    .where(and(eq(staffUsers.inviteTokenHash, await sha256Hex(token)), gt(staffUsers.inviteExpiresAt, now)))
+    .where(and(eq(staffUsers.inviteTokenHash, tokenHash), gt(staffUsers.inviteExpiresAt, now)))
     .limit(1);
-  if (!user || !user.isActive)
-    throw new ApiError(
-      410,
-      'INVITE_INVALID',
-      'This invitation link is invalid or has expired. Ask your administrator for a new one.',
-    );
+  if (!user || !user.isActive) throw inviteInvalid();
   const policy = checkPassword(password, user);
   if (!policy.ok) throw new ApiError(422, 'WEAK_PASSWORD', policy.reason);
+  const passwordHash = await hashPassword(password, config.pbkdf2Iterations);
   await c.var.db.transaction(async (tx) => {
-    await tx
+    // The token is spent in the same statement that sets the password: of two concurrent
+    // calls with one link, the second finds the token already gone and changes nothing.
+    const accepted = await tx
       .update(staffUsers)
       .set({
-        passwordHash: await hashPassword(password, config.pbkdf2Iterations),
+        passwordHash,
         passwordChangedAt: now,
         inviteTokenHash: null,
         inviteExpiresAt: null,
@@ -311,7 +326,16 @@ staffAuthRoutes.post('/accept-invite', jsonBody(AcceptInviteBody), async (c) => 
         lockedUntil: null,
         updatedAt: now,
       })
-      .where(eq(staffUsers.id, user.id));
+      .where(
+        and(
+          eq(staffUsers.id, user.id),
+          eq(staffUsers.inviteTokenHash, tokenHash),
+          gt(staffUsers.inviteExpiresAt, now),
+          eq(staffUsers.isActive, true),
+        ),
+      )
+      .returning({ id: staffUsers.id });
+    if (accepted.length !== 1) throw inviteInvalid();
     // The same link doubles as an admin-issued password reset: end any old sessions.
     await revokeStaffSessions(tx, user.id, now);
     await audit(c, tx, {

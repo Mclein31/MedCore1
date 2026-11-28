@@ -11,7 +11,7 @@ import { loadConfig, type Config } from './env';
 import { FieldCipher } from './lib/crypto';
 import { createLogger } from './lib/log';
 import { createSmtpMailer, type OpenSocket } from './services/mailer';
-import { purgeExpired } from './services/retention';
+import { runRetentionPurge } from './services/retention';
 
 interface Env {
   HYPERDRIVE: { connectionString: string };
@@ -86,6 +86,9 @@ export default {
   async scheduled(_event: unknown, env: Env, ctx: ExecutionContext): Promise<void> {
     const client = new pg.Client({ connectionString: env.HYPERDRIVE.connectionString });
     await client.connect();
-    ctx.waitUntil(purgeExpired(createDb(client), new Date()).finally(() => client.end()));
+    // Same purge and the same log lines as the Node runtime (counts, or the failure).
+    ctx.waitUntil(
+      runRetentionPurge(createDb(client), createLogger('info'), new Date()).finally(() => client.end()),
+    );
   },
 };

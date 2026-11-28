@@ -3,6 +3,7 @@ import {
   formatPeso,
   PageQuery,
   ResolveDisputeBody,
+  StaffPaymentBody,
   UpdateBedBody,
   UpdatePatientContactBody,
   VerifyGatePassBody,
@@ -24,7 +25,6 @@ import {
   patients,
   payments,
   philhealthClaims,
-  promissoryNotes,
   receipts,
   staffUsers,
   timelineEvents,
@@ -39,6 +39,7 @@ import { resolveDispute } from '../services/disputes';
 import { buildEsoaXml } from '../services/esoa';
 import { verifyPass } from '../services/gatePass';
 import { enforce, LIMITS } from '../services/rateLimit';
+import { payPromissoryInstallment } from '../services/settlement';
 import { likePattern, staffEncounterScope } from '../services/views';
 
 export const staffOperationRoutes = new Hono<AppBindings>();
@@ -373,6 +374,8 @@ staffOperationRoutes.get('/encounters/:id/esoa.xml', requirePermission('claim:re
     .innerJoin(philhealthClaims, eq(philhealthClaims.encounterId, encounters.id))
     .where(and(eq(encounters.id, id), eq(encounters.facilityId, staff.facilityId)));
   if (!row) throw notFound('Claim');
+  // A voided stay is not billable: no statement of account leaves the hospital for it.
+  if (row.encounter.voidedAt) throw conflict('STAY_VOIDED', 'This stay was voided.');
   if (row.encounter.billState === 'DRAFT')
     throw conflict('BILL_NOT_FINAL', 'Finalize the bill before exporting the eSOA.');
   const [physician] = await c.var.db
@@ -908,60 +911,34 @@ staffOperationRoutes.put(
 );
 
 // ---------------------------------------------------------------- promissory installment settlement
+// The body is optional: an empty one records a cash payment by the borrower on the note.
+const PayInstallmentBody = z.strictObject({
+  rail: StaffPaymentBody.shape.rail.optional(),
+  payerName: StaffPaymentBody.shape.payerName.optional(),
+  externalReference: StaffPaymentBody.shape.externalReference,
+});
+
 staffOperationRoutes.post(
   '/promissory-notes/:id/installments/:seq/pay',
   requirePermission('payment:record'),
+  jsonBody(PayInstallmentBody),
   async (c) => {
     const id = idParam(c, 'id', 'Promissory note');
     const seq = Number(c.req.param('seq'));
     if (!Number.isInteger(seq) || seq < 1) {
       throw new ApiError(422, 'INVALID_INSTALLMENT', 'Select a valid installment number.');
     }
-    const now = c.var.services.now();
-    const updated = await c.var.db.transaction(async (tx) => {
-      const [note] = await tx
-        .select()
-        .from(promissoryNotes)
-        .where(and(eq(promissoryNotes.id, id), eq(promissoryNotes.facilityId, c.var.staff.facilityId)))
-        .for('update');
-      if (!note) throw notFound('Promissory note');
-      const schedule = Array.isArray(note.schedule)
-        ? (note.schedule as Array<{
-            sequence?: number;
-            installmentNumber?: number;
-            dueDate: string;
-            amountCents?: number;
-            amount?: number;
-            status?: string;
-            paidAt?: string | null;
-          }>)
-        : [];
-      const idx = schedule.findIndex((s, i) => (s.sequence ?? s.installmentNumber ?? i + 1) === seq);
-      if (idx === -1) throw notFound('Installment');
-      const target = schedule[idx]!;
-      if (target.status === 'PAID') {
-        throw conflict('INSTALLMENT_ALREADY_PAID', 'This installment is already marked paid.');
-      }
-      const nextSchedule = schedule.map((item, i) =>
-        i === idx ? { ...item, status: 'PAID', paidAt: now.toISOString() } : item,
-      );
-      const allPaid = nextSchedule.every((item) => item.status === 'PAID');
-      const [saved] = await tx
-        .update(promissoryNotes)
-        .set({
-          schedule: nextSchedule,
-          status: allPaid ? 'SETTLED' : note.status,
-        })
-        .where(eq(promissoryNotes.id, id))
-        .returning();
-      await audit(c, tx, {
-        action: 'PROMISSORY_INSTALLMENT_PAID',
-        resourceType: 'promissory_note',
-        resourceId: id,
-        detail: { sequence: seq, allPaid },
-      });
-      return saved!;
-    });
-    return c.json({ promissoryNote: updated });
+    const body = c.req.valid('json');
+    const result = await c.var.db.transaction((tx) =>
+      payPromissoryInstallment(c, tx, {
+        noteId: id,
+        sequence: seq,
+        rail: body.rail ?? 'CASH',
+        payerName: body.payerName,
+        externalReference: body.externalReference,
+        staffId: c.var.staff.id,
+      }),
+    );
+    return c.json(result, 201);
   },
 );

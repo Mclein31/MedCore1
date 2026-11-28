@@ -1,6 +1,7 @@
 import { and, isNotNull, lt, or, sql } from 'drizzle-orm';
 import type { Database } from '../db/client';
 import { authChallenges, loginCodes, rateLimitBuckets, sessions } from '../db/schema';
+import type { Logger } from '../lib/log';
 
 /**
  * Data minimization (RA 10173): authentication artifacts are deleted once they
@@ -41,4 +42,17 @@ export async function purgeExpired(db: Database, now: Date) {
     rateLimitBuckets: buckets.length,
     sessions: ended.length,
   };
+}
+
+/**
+ * The scheduled job as both runtimes run it (Node interval, Workers cron): purge,
+ * then log the counts, or log the failure. Never throws, so a failed run cannot
+ * crash the process or mark the cron invocation as an unhandled error.
+ */
+export async function runRetentionPurge(db: Database, logger: Logger, now: Date): Promise<void> {
+  try {
+    logger.log('info', 'retention purge', await purgeExpired(db, now));
+  } catch (err) {
+    logger.log('error', 'retention purge failed', { errorMessage: String(err) });
+  }
 }

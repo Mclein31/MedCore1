@@ -642,6 +642,33 @@ export const promissoryNotes = pgTable(
   ],
 );
 
+/**
+ * One row per paid installment of a promissory note. The signed schedule is frozen
+ * (see the terms trigger), so payment progress lives here, append-only. Each row
+ * points at the payment and official receipt that settled it.
+ */
+export const promissoryInstallmentPayments = pgTable(
+  'promissory_installment_payments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    promissoryNoteId: uuid('promissory_note_id')
+      .notNull()
+      .references(() => promissoryNotes.id, { onDelete: 'restrict' }),
+    sequence: integer('sequence').notNull(),
+    paymentId: uuid('payment_id')
+      .notNull()
+      .unique()
+      .references(() => payments.id, { onDelete: 'restrict' }),
+    amountCents: cents('amount_cents').notNull(),
+    paidAt: instant('paid_at').notNull(),
+  },
+  (t) => [
+    uniqueIndex('promissory_installment_payments_note_seq_uq').on(t.promissoryNoteId, t.sequence),
+    check('promissory_installment_payments_sequence', sql`${t.sequence} >= 1`),
+    check('promissory_installment_payments_amount_positive', sql`${t.amountCents} > 0`),
+  ],
+);
+
 export const gatePasses = pgTable(
   'gate_passes',
   {

@@ -9,6 +9,7 @@ import {
   patients,
   payments,
   philhealthClaims,
+  promissoryInstallmentPayments,
   promissoryNotes,
 } from '../db/schema';
 import { notFound } from '../lib/errors';
@@ -60,6 +61,12 @@ export async function recalculateLedger(tx: DbOrTx, encounter: Encounter, now: D
     .select({ total: sql<number>`coalesce(sum(${promissoryNotes.principalCents}), 0)::bigint` })
     .from(promissoryNotes)
     .where(and(eq(promissoryNotes.encounterId, encounter.id), eq(promissoryNotes.status, 'ACTIVE')));
+  // A paid installment moves money from "financed" to "paid": it is already in the payments sum.
+  const [repaid] = await tx
+    .select({ total: sql<number>`coalesce(sum(${promissoryInstallmentPayments.amountCents}), 0)::bigint` })
+    .from(promissoryInstallmentPayments)
+    .innerJoin(promissoryNotes, eq(promissoryNotes.id, promissoryInstallmentPayments.promissoryNoteId))
+    .where(and(eq(promissoryNotes.encounterId, encounter.id), eq(promissoryNotes.status, 'ACTIVE')));
 
   const waterfall: WaterfallResult = computeWaterfall({
     charges: lines,
@@ -71,7 +78,7 @@ export async function recalculateLedger(tx: DbOrTx, encounter: Encounter, now: D
     doctorExcessPfCents: encounter.doctorExcessPfCents,
   });
   const paidCents = Number(paid?.total ?? 0);
-  const financedCents = Number(financed?.total ?? 0);
+  const financedCents = Number(financed?.total ?? 0) - Number(repaid?.total ?? 0);
   const position = settlementPosition(waterfall.netPatientDueCents, paidCents, financedCents);
 
   const values = {

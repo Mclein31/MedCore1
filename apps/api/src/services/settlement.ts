@@ -3,17 +3,27 @@ import {
   formatPeso,
   validateGovernmentId,
   type GovernmentIdType,
+  type Installment,
   type InstallmentTerm,
 } from '@medcore/domain';
 import { and, eq } from 'drizzle-orm';
 import type { AppContext } from '../context';
 import type { DbOrTx } from '../db/client';
-import { beds, disputes, encounters, gatePasses, payments, promissoryNotes, receipts } from '../db/schema';
+import {
+  beds,
+  disputes,
+  encounters,
+  gatePasses,
+  payments,
+  promissoryInstallmentPayments,
+  promissoryNotes,
+  receipts,
+} from '../db/schema';
 import { sha256Hex } from '../lib/crypto';
-import { ApiError, conflict } from '../lib/errors';
+import { ApiError, conflict, notFound } from '../lib/errors';
 import { audit, timeline } from './audit';
 import { issuePass } from './gatePass';
-import { recalculateLedger, type Encounter, type Ledger } from './ledger';
+import { lockEncounter, recalculateLedger, type Encounter, type Ledger } from './ledger';
 import { nextDocumentNumber } from './numbers';
 
 const PAYABLE_BILL_STATES = new Set(['FINALIZED', 'SENT', 'PARTIALLY_PAID']);
@@ -110,20 +120,8 @@ export interface PaymentInput {
  * rejected. Must run in a transaction that already holds the encounter lock.
  */
 export async function recordPayment(c: AppContext, tx: DbOrTx, encounter: Encounter, input: PaymentInput) {
-  const actorKey =
-    input.actor.kind === 'STAFF' ? `staff:${input.actor.staffId}` : `patient:${input.actor.accountId}`;
-  const requestHash = await sha256Hex(
-    JSON.stringify([
-      encounter.id,
-      input.amountCents,
-      input.rail,
-      input.payerName,
-      input.cardBrand ?? null,
-      input.cardLast4 ?? null,
-      input.bank ?? null,
-      input.externalReference ?? null,
-    ]),
-  );
+  const actorKey = paymentActorKey(input.actor);
+  const requestHash = await paymentRequestHash(encounter.id, input);
   const [existing] = await tx
     .select()
     .from(payments)
@@ -152,6 +150,64 @@ export async function recordPayment(c: AppContext, tx: DbOrTx, encounter: Encoun
   }
 
   const now = c.var.services.now();
+  const { payment, receipt } = await insertPaymentWithReceipt(tx, encounter, input, requestHash, now);
+
+  const ledger = await recalculateLedger(tx, encounter, now);
+  if (ledger.balanceCents > 0 && encounter.billState !== 'PARTIALLY_PAID') {
+    await tx
+      .update(encounters)
+      .set({ billState: 'PARTIALLY_PAID', updatedAt: now })
+      .where(eq(encounters.id, encounter.id));
+  }
+  await timeline(
+    c,
+    tx,
+    encounter.id,
+    'PAYMENT',
+    `Payment received: ${formatPeso(input.amountCents)}`,
+    `Official receipt ${receipt.officialReceiptNumber}.`,
+  );
+  await audit(c, tx, {
+    action: 'PAYMENT_RECORDED',
+    resourceType: 'payment',
+    resourceId: payment.id,
+    facilityId: encounter.facilityId,
+    detail: {
+      encounterId: encounter.id,
+      amountCents: input.amountCents,
+      rail: input.rail,
+      simulated: input.isSimulated,
+    },
+  });
+  await clearIfSettled(c, tx, encounter, ledger);
+  return { payment, receipt, replayed: false };
+}
+
+const paymentActorKey = (actor: PaymentInput['actor']) =>
+  actor.kind === 'STAFF' ? `staff:${actor.staffId}` : `patient:${actor.accountId}`;
+
+const paymentRequestHash = (encounterId: string, input: PaymentInput) =>
+  sha256Hex(
+    JSON.stringify([
+      encounterId,
+      input.amountCents,
+      input.rail,
+      input.payerName,
+      input.cardBrand ?? null,
+      input.cardLast4 ?? null,
+      input.bank ?? null,
+      input.externalReference ?? null,
+    ]),
+  );
+
+/** Write a payment and its official receipt (next gap-free OR number). The caller holds the encounter lock. */
+async function insertPaymentWithReceipt(
+  tx: DbOrTx,
+  encounter: Encounter,
+  input: PaymentInput,
+  requestHash: string,
+  now: Date,
+) {
   const [payment] = await tx
     .insert(payments)
     .values({
@@ -166,7 +222,7 @@ export async function recordPayment(c: AppContext, tx: DbOrTx, encounter: Encoun
       bank: input.bank ?? null,
       externalReference: input.externalReference ?? null,
       isSimulated: input.isSimulated,
-      actorKey,
+      actorKey: paymentActorKey(input.actor),
       idempotencyKey: input.idempotencyKey,
       requestHash,
       recordedByStaffId: input.actor.kind === 'STAFF' ? input.actor.staffId : null,
@@ -184,36 +240,7 @@ export async function recordPayment(c: AppContext, tx: DbOrTx, encounter: Encoun
       issuedAt: now,
     })
     .returning();
-
-  const ledger = await recalculateLedger(tx, encounter, now);
-  if (ledger.balanceCents > 0 && encounter.billState !== 'PARTIALLY_PAID') {
-    await tx
-      .update(encounters)
-      .set({ billState: 'PARTIALLY_PAID', updatedAt: now })
-      .where(eq(encounters.id, encounter.id));
-  }
-  await timeline(
-    c,
-    tx,
-    encounter.id,
-    'PAYMENT',
-    `Payment received: ${formatPeso(input.amountCents)}`,
-    `Official receipt ${receipt!.officialReceiptNumber}.`,
-  );
-  await audit(c, tx, {
-    action: 'PAYMENT_RECORDED',
-    resourceType: 'payment',
-    resourceId: payment!.id,
-    facilityId: encounter.facilityId,
-    detail: {
-      encounterId: encounter.id,
-      amountCents: input.amountCents,
-      rail: input.rail,
-      simulated: input.isSimulated,
-    },
-  });
-  await clearIfSettled(c, tx, encounter, ledger);
-  return { payment: payment!, receipt: receipt!, replayed: false };
+  return { payment: payment!, receipt: receipt! };
 }
 
 export interface NoteInput {
@@ -309,6 +336,115 @@ export async function createPromissoryNote(
   });
   await clearIfSettled(c, tx, encounter, ledger);
   return note!;
+}
+
+export interface InstallmentPaymentInput {
+  noteId: string;
+  sequence: number;
+  rail: PaymentInput['rail'];
+  /** Defaults to the borrower on the note. */
+  payerName?: string;
+  externalReference?: string;
+  staffId: string;
+}
+
+/**
+ * Collect one installment of a signed promissory note (usually after discharge).
+ * The signed schedule never changes: the payment and its official receipt are
+ * recorded like any other payment, and an append-only installment row links them
+ * to the note. In the ledger the amount moves from "financed" to "paid", so the
+ * balance stays where it was. The note is SETTLED once every installment is paid.
+ */
+export async function payPromissoryInstallment(c: AppContext, tx: DbOrTx, input: InstallmentPaymentInput) {
+  const facilityId = c.var.staff.facilityId;
+  const [candidate] = await tx
+    .select({ encounterId: promissoryNotes.encounterId })
+    .from(promissoryNotes)
+    .where(and(eq(promissoryNotes.id, input.noteId), eq(promissoryNotes.facilityId, facilityId)));
+  if (!candidate) throw notFound('Promissory note');
+  // Respect the global lock order: encounter first, then the note.
+  const encounter = await lockEncounter(tx, candidate.encounterId, facilityId);
+  if (encounter.voidedAt) throw conflict('STAY_VOIDED', 'This stay was voided.');
+  const [note] = await tx
+    .select()
+    .from(promissoryNotes)
+    .where(eq(promissoryNotes.id, input.noteId))
+    .for('update');
+  if (!note) throw notFound('Promissory note');
+  if (note.status !== 'ACTIVE') {
+    throw conflict('NOTE_NOT_ACTIVE', 'This promissory note is already settled or cancelled.');
+  }
+  const schedule = Array.isArray(note.schedule) ? (note.schedule as Installment[]) : [];
+  const target = schedule.find((item) => item.sequence === input.sequence);
+  if (!target) throw notFound('Installment');
+  const paidRows = await tx
+    .select({ sequence: promissoryInstallmentPayments.sequence })
+    .from(promissoryInstallmentPayments)
+    .where(eq(promissoryInstallmentPayments.promissoryNoteId, note.id));
+  const paid = new Set(paidRows.map((row) => row.sequence));
+  if (paid.has(target.sequence)) {
+    throw conflict('INSTALLMENT_ALREADY_PAID', 'This installment is already marked paid.');
+  }
+
+  const now = c.var.services.now();
+  const paymentInput: PaymentInput = {
+    amountCents: target.amountCents,
+    rail: input.rail,
+    payerName: input.payerName ?? note.borrowerName,
+    externalReference: input.externalReference,
+    isSimulated: false,
+    // One key per installment: the unique (note, sequence) index is the real double-payment guard.
+    idempotencyKey: `installment:${note.id}:${target.sequence}`,
+    actor: { kind: 'STAFF', staffId: input.staffId },
+  };
+  const { payment, receipt } = await insertPaymentWithReceipt(
+    tx,
+    encounter,
+    paymentInput,
+    await paymentRequestHash(encounter.id, paymentInput),
+    now,
+  );
+  await tx.insert(promissoryInstallmentPayments).values({
+    promissoryNoteId: note.id,
+    sequence: target.sequence,
+    paymentId: payment.id,
+    amountCents: target.amountCents,
+    paidAt: now,
+  });
+  paid.add(target.sequence);
+  const allPaid = schedule.every((item) => paid.has(item.sequence));
+  // Only the status may change on a signed note (terms trigger).
+  const [saved] = allPaid
+    ? await tx
+        .update(promissoryNotes)
+        .set({ status: 'SETTLED' })
+        .where(eq(promissoryNotes.id, note.id))
+        .returning()
+    : [note];
+  const ledger = await recalculateLedger(tx, encounter, now);
+  await timeline(
+    c,
+    tx,
+    encounter.id,
+    'PAYMENT',
+    `Payment received: ${formatPeso(target.amountCents)}`,
+    `Official receipt ${receipt.officialReceiptNumber}.`,
+  );
+  await audit(c, tx, {
+    action: 'PROMISSORY_INSTALLMENT_PAID',
+    resourceType: 'promissory_note',
+    resourceId: note.id,
+    facilityId: encounter.facilityId,
+    detail: {
+      encounterId: encounter.id,
+      sequence: target.sequence,
+      amountCents: target.amountCents,
+      paymentId: payment.id,
+      rail: input.rail,
+      allPaid,
+    },
+  });
+  return { promissoryNote: saved!, payment, receipt, ledger };
 }
 
 export async function activePassFor(db: DbOrTx, encounterId: string) {

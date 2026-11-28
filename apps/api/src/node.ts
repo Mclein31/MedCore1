@@ -7,7 +7,7 @@ import { ConfigError, loadConfig } from './env';
 import { FieldCipher } from './lib/crypto';
 import { createLogger } from './lib/log';
 import { createConsoleMailer, createSmtpMailer } from './services/mailer';
-import { purgeExpired } from './services/retention';
+import { runRetentionPurge } from './services/retention';
 import { openNodeSocket } from './runtime/nodeSocket';
 
 function main() {
@@ -49,16 +49,7 @@ function main() {
     logger.log('info', 'MedCore API listening', { host: info.address, port: info.port, env: config.env });
   });
 
-  const retention = setInterval(
-    () => {
-      purgeExpired(db, new Date())
-        .then((counts) => logger.log('info', 'retention purge', counts))
-        .catch((err: unknown) =>
-          logger.log('error', 'retention purge failed', { errorMessage: String(err) }),
-        );
-    },
-    60 * 60 * 1000,
-  );
+  const retention = setInterval(() => void runRetentionPurge(db, logger, new Date()), 60 * 60 * 1000);
   retention.unref();
 
   const shutdown = (signal: string) => {

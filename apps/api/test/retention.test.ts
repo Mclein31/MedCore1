@@ -1,9 +1,12 @@
-/** The hourly purge (D13): what it deletes, what it keeps. */
+/** The hourly purge (D13): what it deletes, what it keeps, and what each runtime logs. */
 import { eq, inArray } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { Database } from '../src/db/client';
 import * as s from '../src/db/schema';
-import { purgeExpired } from '../src/services/retention';
-import { createHarness, type Harness } from './harness';
+import { createMemoryLogger } from '../src/lib/log';
+import { purgeExpired, runRetentionPurge } from '../src/services/retention';
+import worker from '../src/worker';
+import { createHarness, DATABASE_URL, type Harness } from './harness';
 
 let h: Harness;
 beforeAll(async () => {
@@ -119,5 +122,55 @@ describe('retention purge', () => {
       .where(inArray(s.rateLimitBuckets.key, [`${tag}-old`, `${tag}-new`]));
     expect(buckets.map((b) => b.key)).toEqual([`${tag}-new`]);
     expect(await h.db.select().from(s.auditLogs).where(eq(s.auditLogs.id, audit!.id))).toHaveLength(1);
+  });
+});
+
+describe('retention purge logging', () => {
+  const COUNT_KEYS = ['challenges', 'codes', 'rateLimitBuckets', 'sessions'];
+
+  it('logs the purge counts, or the failure without throwing', async () => {
+    const logger = createMemoryLogger();
+    await runRetentionPurge(h.db, logger, new Date());
+    expect(logger.lines).toHaveLength(1);
+    expect(logger.lines[0]).toMatchObject({ level: 'info', msg: 'retention purge' });
+    expect(Object.keys(logger.lines[0]!.fields).sort()).toEqual(COUNT_KEYS);
+
+    const broken = {
+      delete: () => {
+        throw new Error('database unavailable');
+      },
+    } as unknown as Database;
+    await runRetentionPurge(broken, logger, new Date());
+    expect(logger.lines[1]).toMatchObject({
+      level: 'error',
+      msg: 'retention purge failed',
+      fields: { errorMessage: 'Error: database unavailable' },
+    });
+  });
+
+  it('logs the same counts from the Workers cron as the Node interval does', async () => {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'warn').mockImplementation((line: string) => void lines.push(line));
+    const pending: Promise<unknown>[] = [];
+    try {
+      await worker.scheduled(
+        {},
+        { HYPERDRIVE: { connectionString: DATABASE_URL } },
+        { waitUntil: (task) => void pending.push(task) },
+      );
+      await Promise.all(pending);
+    } finally {
+      spy.mockRestore();
+    }
+    const logged = lines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line.msg === 'retention purge');
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({ level: 'info', rateLimitBuckets: expect.any(Number) });
+    expect(
+      Object.keys(logged[0]!)
+        .filter((key) => COUNT_KEYS.includes(key))
+        .sort(),
+    ).toEqual(COUNT_KEYS);
   });
 });

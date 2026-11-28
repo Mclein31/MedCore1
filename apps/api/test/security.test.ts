@@ -1,8 +1,9 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import * as s from '../src/db/schema';
-import { base32Decode, sha256Hex } from '../src/lib/crypto';
+import { base32Decode, randomToken, sha256Hex } from '../src/lib/crypto';
+import { hashPassword } from '../src/lib/password';
 import { currentStep, hotp } from '../src/lib/totp';
 import { geminiClient } from '../src/services/ai/geminiClient';
 import { LIMITS } from '../src/services/rateLimit';
@@ -238,6 +239,82 @@ describe('staff sign-in', () => {
       currentPassword: 'a brand new long passphrase 7',
       newPassword: PASSWORD,
     });
+  });
+});
+
+describe('sign-in state under concurrent requests', () => {
+  async function newStaff(values: Partial<typeof s.staffUsers.$inferInsert> = {}) {
+    const tag = crypto.randomUUID().slice(0, 8);
+    const [user] = await h.db
+      .insert(s.staffUsers)
+      .values({
+        facilityId: h.fixture.facility.id,
+        email: `race.${tag}@staff.example.test`,
+        fullName: `Race Tester ${tag}`,
+        role: 'BILLING_SPECIALIST',
+        title: 'Billing',
+        ...values,
+      })
+      .returning();
+    return user!;
+  }
+  const row = async (id: string) =>
+    (await h.db.select().from(s.staffUsers).where(eq(s.staffUsers.id, id)))[0]!;
+  const audits = async (id: string, action: string) =>
+    h.db
+      .select({ id: s.auditLogs.id })
+      .from(s.auditLogs)
+      .where(and(eq(s.auditLogs.resourceId, id), eq(s.auditLogs.action, action)));
+  const login = (userEmail: string, password: string) =>
+    h.client().post('/api/v1/auth/staff/login', { email: userEmail, password });
+
+  it('lets one invitation link set a password once, even when two requests race', async () => {
+    const token = randomToken(32);
+    const user = await newStaff({
+      inviteTokenHash: await sha256Hex(token),
+      inviteExpiresAt: new Date(h.services.now().getTime() + 60 * 60 * 1000),
+    });
+    const passwords = ['amber river lantern 2741', 'cobalt meadow falcon 9183'];
+    const results = await Promise.all(
+      passwords.map((password) => h.client().post('/api/v1/auth/staff/accept-invite', { token, password })),
+    );
+    expect(results.map((r) => r.status).sort()).toEqual([200, 410]);
+    expect(results.find((r) => r.status === 410)!.body.error.code).toBe('INVITE_INVALID');
+    const winner = passwords[results.findIndex((r) => r.status === 200)]!;
+    const loser = passwords.find((p) => p !== winner)!;
+
+    const saved = await row(user.id);
+    expect(saved.inviteTokenHash).toBeNull();
+    expect(await audits(user.id, 'STAFF_INVITE_ACCEPTED')).toHaveLength(1);
+    expect((await login(user.email, loser)).status).toBe(401);
+    expect((await login(user.email, winner)).status).toBe(200);
+    const replay = await h.client().post('/api/v1/auth/staff/accept-invite', { token, password: loser });
+    expect(replay.status).toBe(410);
+  });
+
+  it('counts every wrong password that arrives at once', async () => {
+    const user = await newStaff({ passwordHash: await hashPassword(PASSWORD, h.config.pbkdf2Iterations) });
+    const wrong = await Promise.all([1, 2, 3, 4].map((i) => login(user.email, `wrong password ${i}`)));
+    expect(wrong.map((r) => r.status)).toEqual([401, 401, 401, 401]);
+    const counted = await row(user.id);
+    expect(counted.failedLoginCount).toBe(4);
+    expect(counted.lockedUntil).toBeNull();
+    expect((await login(user.email, PASSWORD)).status).toBe(200);
+    expect((await row(user.id)).failedLoginCount).toBe(0);
+  });
+
+  it('locks exactly once when more than five wrong passwords race', async () => {
+    const user = await newStaff({ passwordHash: await hashPassword(PASSWORD, h.config.pbkdf2Iterations) });
+    const wrong = await Promise.all(
+      [1, 2, 3, 4, 5, 6, 7].map((i) => login(user.email, `wrong password ${i}`)),
+    );
+    expect(wrong.every((r) => r.status === 401)).toBe(true);
+    const locked = await row(user.id);
+    expect(locked.lockedUntil!.getTime()).toBeGreaterThan(h.services.now().getTime());
+    // Failures that land after the lock are not counted toward the next window.
+    expect(locked.failedLoginCount).toBe(0);
+    expect(await audits(user.id, 'STAFF_ACCOUNT_LOCKED')).toHaveLength(1);
+    expect((await login(user.email, PASSWORD)).status).toBe(401);
   });
 });
 

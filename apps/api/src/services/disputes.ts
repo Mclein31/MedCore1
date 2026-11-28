@@ -1,5 +1,5 @@
 import { canWaive, formatPeso, type StaffRole } from '@medcore/domain';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { AppContext } from '../context';
 import type { DbOrTx } from '../db/client';
 import { charges, disputes, encounters } from '../db/schema';
@@ -112,7 +112,10 @@ export async function resolveDispute(
       resolvedAt: now,
     })
     .where(eq(disputes.id, dispute.id));
-  // Removing a fee also removes any patient-only excess that sat on top of it.
+  // Removing a fee also removes any patient-only excess that sat on top of it. An excess
+  // (room upgrade, PF above the ceiling) is the part of a payer-covered line above the
+  // payer's allowance, so it is capped by the covered lines still on the bill. Removed
+  // lines are not on the bill: counting them left an excess the waterfall then rejects.
   let current = encounter;
   if (
     decision === 'WAIVE' &&
@@ -126,6 +129,7 @@ export async function resolveDispute(
           eq(charges.encounterId, encounter.id),
           eq(charges.category, charge.category),
           eq(charges.coverage, 'COVERED'),
+          isNull(charges.removedAt),
         ),
       );
     const left = remaining.reduce((sum, line) => sum + line.grossCents, 0);
