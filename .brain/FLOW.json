@@ -216,7 +216,7 @@
    "label": "Operations API",
    "kind": "api",
    "layer": "backend",
-   "detail": "Patients, beds, disputes, claims and eSOA, analytics, notifications, SMS outbox (physicians see only their own patients), lobby verify and facility rules.",
+   "detail": "Patients, beds, disputes, claims and eSOA, analytics, notifications, SMS outbox (physicians see only their own patients), lobby verify, facility rules and promissory installment collection.",
    "file": "apps/api/src/routes/staffOperations.ts"
   },
   {
@@ -248,7 +248,7 @@
    "label": "Ledger + settlement",
    "kind": "service",
    "layer": "backend",
-   "detail": "Recalculates ledgers, records payments, promissory notes and clears settled stays.",
+   "detail": "Recalculates ledgers, records payments, promissory notes and their installment payments (refused on voided stays) and clears settled stays.",
    "file": "apps/api/src/services/settlement.ts"
   },
   {
@@ -288,7 +288,7 @@
    "label": "Hourly purge cron",
    "kind": "job",
    "layer": "backend",
-   "detail": "Deletes expired codes, challenges, rate-limit buckets and old sessions.",
+   "detail": "Deletes expired codes, challenges, rate-limit buckets and old sessions, then logs the counts or the failure (Workers cron or Node interval).",
    "file": "apps/api/src/services/retention.ts"
   },
   {
@@ -296,7 +296,7 @@
    "label": "Postgres tables",
    "kind": "store",
    "layer": "backend",
-   "detail": "Encounters, charges, ledgers, payments, passes, disputes, claims, beds, audit logs and sessions.",
+   "detail": "Encounters, charges, ledgers, payments, promissory notes and installment payments, passes, disputes, claims, beds, audit logs and sessions.",
    "file": "apps/api/src/db/schema.ts"
   },
   {
@@ -456,7 +456,7 @@
    "label": "Stay voided?",
    "kind": "decision",
    "layer": "backend",
-   "detail": "A voided stay is frozen: resolving its disputes or marking its claim transmitted is rejected with 409.",
+   "detail": "A voided stay is frozen: resolving its disputes, marking its claim transmitted or exporting its eSOA is rejected with 409.",
    "file": "apps/api/src/routes/staffOperations.ts"
   }
  ],
@@ -969,7 +969,7 @@
   {
    "from": "api.ops",
    "to": "dc.voided",
-   "label": "resolve / transmit"
+   "label": "resolve/transmit/eSOA"
   },
   {
    "from": "dc.voided",
@@ -984,7 +984,7 @@
   {
    "from": "dc.voided",
    "to": "db.core",
-   "label": "no: claim transmitted"
+   "label": "no: transmit / eSOA"
   },
   {
    "from": "api.patient",
@@ -1000,6 +1000,11 @@
    "from": "svc.disputes",
    "to": "svc.ledger",
    "label": "recalculates, settles"
+  },
+  {
+   "from": "api.ops",
+   "to": "svc.ledger",
+   "label": "pays installment"
   },
   {
    "from": "svc.disputes",
